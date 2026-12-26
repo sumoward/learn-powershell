@@ -1,11 +1,25 @@
-# Learn PowerShell
+# Learn PowerShell — Legion Pi launcher
 
-I use this repository as my learning and showcase space for PowerShell: small programs, notes, and experiments as I work through the language.
+Day 10 of the learn-repo series (2026-12-26). The sample app is **LegionPi**:
+a health check and launcher for the Pi swarm on the Lenovo Legion — Ollama,
+Basalt, the swarm dashboard/API, WSL, and the `pi-swarm` tmux session
+(lead + three workers).
 
-## Status
+The PowerShell idea it is built around: **the pipeline carries objects, not
+text**. Every check returns an object; filtering, summarising, JSON logging
+and launch planning are all just downstream pipeline stages.
 
-Planned — this repository is a placeholder with standard scaffolding only. No code yet.
+## Start here
+
+1. `README.md` in the repo — quick start, module usage, layout.
+2. `./Start-LegionPi.ps1` — health table + launch plan, starts nothing.
+3. `./Start-LegionPi.ps1 -Launch -WhatIf` — preview a launch.
+4. `pwsh ./examples/demo.ps1` — simulated cold start, runs anywhere.
+5. `Invoke-Pester ./tests` — 24 Pester tests.
 
 ## Pages
 
-- [AI Lessons Learned](AI-Lessons-Learned)
+- [Ideas](Ideas) — extension ideas found while building.
+- [AI-Lessons-Learned](AI-Lessons-Learned) — what the AI got wrong, what
+  PowerShell taught.
+- [Build-Log](Build-Log) — how Day 10 actually went.

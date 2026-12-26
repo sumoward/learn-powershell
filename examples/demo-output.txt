@@ -1,0 +1,50 @@
+== Health (objects, not text - pipe them anywhere) ==
+
+Name           Kind    Status  Detail
+----           ----    ------  ------
+Ollama         Http    Down    Connection refused (simulated cold start)
+Basalt         Http    Up      HTTP 200
+SwarmDashboard Http    Up      HTTP 200
+SwarmApi       Http    Up      HTTP 200
+ollama         Command Up      C:\tools\ollama.exe
+wsl            Command Up      C:\tools\wsl.exe
+pi-swarm       Tmux    Missing Session does not exist yet
+
+== Only the problems, via the pipeline ==
+
+Name     Status  Detail
+----     ------  ------
+Ollama   Down    Connection refused (simulated cold start)
+pi-swarm Missing Session does not exist yet
+
+== Summary ==
+
+Total    : 7
+Up       : 5
+Down     : 1
+Missing  : 1
+Skipped  : 0
+Overall  : Degraded
+ExitCode : 1
+
+== Launch plan ==
+
+Action            Target   Command
+------            ------   -------
+StartOllama       Ollama   ollama serve
+WaitForEndpoint   Ollama   poll http://localhost:11434/api/tags
+CreateTmuxSession pi-swarm tmux new-session -d -s pi-swarm  # panes: lead, work
+                           er-1, worker-2, worker-3
+
+== Launch, previewed with -WhatIf (nothing is started) ==
+What if: Performing the operation "ollama serve" on target "StartOllama Ollama".
+
+What if: Performing the operation "poll http://localhost:11434/api/tags" on target "WaitForEndpoint Ollama".
+What if: Performing the operation "tmux new-session -d -s pi-swarm  # panes: lead, worker-1, worker-2, worker-3" on target "CreateTmuxSession pi-swarm".
+Action            Target   Result  Detail
+------            ------   ------  ------
+StartOllama       Ollama   Planned ollama serve
+WaitForEndpoint   Ollama   Planned poll http://localhost:11434/api/tags
+CreateTmuxSession pi-swarm Planned tmux new-session -d -s pi-swarm  # panes: le
+                                   ad, worker-1, worker-2, worker-3
+

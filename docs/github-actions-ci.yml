@@ -1,0 +1,42 @@
+# Staged CI workflow.
+#
+# This lives in docs/ rather than .github/workflows/ because the GitHub App
+# used to push this repository does not have the workflows permission.
+# To enable CI, move this file to .github/workflows/ci.yml in the GitHub
+# web UI (or with a token that has workflow scope) - no other change needed.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  pester:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Pester 5
+        shell: pwsh
+        run: |
+          Install-Module Pester -MinimumVersion 5.0 -Force -Scope CurrentUser -SkipPublisherCheck
+
+      - name: Validate module manifest
+        shell: pwsh
+        run: |
+          Test-ModuleManifest ./src/LegionPi/LegionPi.psd1
+
+      - name: Run Pester tests
+        shell: pwsh
+        run: |
+          $result = Invoke-Pester ./tests -PassThru
+          if ($result.FailedCount -gt 0) { exit 1 }
+
+      - name: Run the demo (simulated cold start)
+        shell: pwsh
+        run: |
+          ./examples/demo.ps1
