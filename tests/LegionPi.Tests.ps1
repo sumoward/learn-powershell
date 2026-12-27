@@ -535,6 +535,22 @@ Describe 'Start-LegionPi.ps1' {
         $report.launch.Result | Should -Contain 'Planned'
     }
 
+    It 'refuses -Json with a confirmation prompt for <Name>' -ForEach @(
+        @{ Name = '-Launch'; Extra = @('-Launch') }
+        @{ Name = '-LogPath'; Extra = @('-LogPath', 'unused.jsonl') }
+    ) {
+        $ErrorActionPreference = 'Continue'
+        $out = & $script:shell -NoProfile -NonInteractive -File $script:entry -ConfigPath $script:config -Json -Confirm @Extra 2>&1
+        $LASTEXITCODE | Should -Be 3
+        "$out" | Should -Match '-Json cannot prompt'
+    }
+
+    It 'allows -Json with -Confirm:$false' {
+        $command = "& '$script:entry' -ConfigPath '$script:config' -Json -Launch -Confirm:`$false"
+        $out = & $script:shell -NoProfile -NonInteractive -Command $command
+        ($out -join "`n" | ConvertFrom-Json).summary.Total | Should -Be 1
+    }
+
     It 'honours -Confirm instead of launching unasked' {
         $cold = Join-Path $TestDrive 'confirm.json'
         @{

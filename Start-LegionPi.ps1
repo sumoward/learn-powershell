@@ -51,6 +51,12 @@ try {
     $config = Get-LegionPiConfig @configParams
     if ($LogPath) { $config.LogPath = $LogPath }
 
+    # A confirmation prompt is written to stdout, ahead of the JSON.
+    if ($Json -and -not $WhatIfPreference -and $ConfirmPreference -in 'Low', 'Medium' -and
+        ($Launch -or $config.LogPath)) {
+        throw '-Json cannot prompt for confirmation; drop -Confirm, or preview with -WhatIf'
+    }
+
     $health  = @(Get-LegionPiHealth -Config $config)
     $summary = $health | Get-LegionPiSummary
     $plan    = @(New-LegionPiLaunchPlan -Health $health -Config $config)
