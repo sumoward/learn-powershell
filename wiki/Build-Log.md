@@ -33,3 +33,13 @@
 7. Not yet done, honestly: a live run on the Legion itself. The launch
    path is fake-tested and `-WhatIf`-previewed only. First item on the
    Ideas page.
+
+## Review pass — learn-powershell
+
+1. Ran the first build by hand in PowerShell 7 and a real tmux, and fixed
+   what that found (see AI-Lessons-Learned).
+2. Added input validation, exit code 3, ten numbered lessons and the missing
+   wiki pages.
+3. Moved CI from `docs/` to `.github/workflows/ci.yml`: Linux and Windows,
+   plus Windows PowerShell 5.1.
+4. Not tried: the live Legion, WSL, a real Ollama.

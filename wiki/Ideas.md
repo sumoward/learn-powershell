@@ -22,8 +22,8 @@ payoff:
    fully-down machine takes ~12 seconds. PowerShell 7's
    `ForEach-Object -Parallel` (or runspaces on 5.1) would fix that and is
    a genuinely PowerShell-specific thing to learn next.
-6. **PSScriptAnalyzer in CI** and a `build.ps1` (InvokeBuild) running
-   analyse + test + manifest validation as one command.
+6. **A `build.ps1`** (InvokeBuild) running what CI runs (analyse, test,
+   manifest validation) as one command.
 7. **Publish to the PowerShell Gallery** once it has survived real use —
    the manifest already carries tags, licence and project URIs.
 8. **Voice pane + model warm-up.** Add the voice service (8792) to the

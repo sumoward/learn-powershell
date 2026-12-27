@@ -11,14 +11,17 @@ and launch planning are all just downstream pipeline stages.
 
 ## Start here
 
-1. `README.md` in the repo — quick start, module usage, layout.
+1. `lessons/README.md` in the repo — ten numbered, runnable lessons.
 2. `./Start-LegionPi.ps1` — health table + launch plan, starts nothing.
 3. `./Start-LegionPi.ps1 -Launch -WhatIf` — preview a launch.
 4. `pwsh ./examples/demo.ps1` — simulated cold start, runs anywhere.
-5. `Invoke-Pester ./tests` — 24 Pester tests.
+5. `Invoke-Pester ./tests` — the Pester tests.
 
 ## Pages
 
+- [Setup-and-Build](Setup-and-Build)
+- [Topics-and-Structure](Topics-and-Structure)
+- [Learning-Notes](Learning-Notes)
 - [Ideas](Ideas) — extension ideas found while building.
 - [AI-Lessons-Learned](AI-Lessons-Learned) — what the AI got wrong, what
   PowerShell taught.
