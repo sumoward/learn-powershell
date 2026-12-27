@@ -72,8 +72,8 @@ comment-based help (`Get-Help Get-LegionPiHealth -Examples`).
 2. **Commands** on `PATH` (`ollama`, `wsl`) via `Get-Command`. Aliases and
    PowerShell functions do not count.
 3. **The tmux session** (`pi-swarm`, exact name), asked through `wsl.exe -e`
-   on Windows or local `tmux` elsewhere; `Skipped` when there is no working
-   tmux to ask.
+   on Windows or local `tmux` elsewhere; `Skipped` when neither exists to
+   ask.
 4. **Launch plan**: Ollama down but installed → `StartOllama` +
    `WaitForEndpoint`; session missing → `CreateTmuxSession` with the
    configured panes; a down Ollama or required endpoint it cannot fix → a

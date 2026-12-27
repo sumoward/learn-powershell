@@ -183,8 +183,8 @@ function Invoke-Tmux {
 }
 
 function Test-DefaultTmuxSession {
-    # Returns $true/$false for "session exists", or $null when there is no
-    # working tmux to ask.
+    # Returns $true/$false for "session exists", or $null when neither WSL
+    # nor a local tmux is available to ask.
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)] [string] $SessionName,
@@ -192,7 +192,6 @@ function Test-DefaultTmuxSession {
     )
     $tmux = Get-TmuxCommand -Distro $Distro
     if (-not $tmux) { return $null }
-    if ((Invoke-Tmux -Tmux $tmux -Arguments '-V').ExitCode -ne 0) { return $null }
     # '=' asks for an exact name; a bare name also matches as a prefix.
     return ((Invoke-Tmux -Tmux $tmux -Arguments 'has-session', '-t', "=$SessionName").ExitCode -eq 0)
 }
@@ -474,7 +473,7 @@ function Get-LegionPiHealth {
         if ($null -eq $exists) {
             New-HealthResult -Name $Config.Tmux.SessionName -Kind Tmux `
                 -Target "tmux:$($Config.Tmux.SessionName)" -Status Skipped `
-                -Detail 'No working tmux to ask (directly or through wsl.exe)'
+                -Detail 'Neither wsl.exe nor tmux available to ask'
         }
         elseif ($exists) {
             New-HealthResult -Name $Config.Tmux.SessionName -Kind Tmux `

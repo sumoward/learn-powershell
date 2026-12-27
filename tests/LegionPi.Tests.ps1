@@ -381,11 +381,16 @@ Describe 'Reaching tmux' {
         }
     }
 
-    It 'reports unknown, not up, when tmux itself fails' {
+    It 'reports the session missing, not skipped, when WSL has no tmux' {
         InModuleScope LegionPi {
             Mock Get-TmuxCommand { [pscustomobject]@{ File = 'wsl.exe'; Prefix = @('-e', 'tmux') } }
-            Mock Invoke-Tmux { [pscustomobject]@{ ExitCode = 1; Output = 'no installed distributions' } }
-            Test-DefaultTmuxSession -SessionName 'pi-swarm' | Should -BeNullOrEmpty
+            Mock Invoke-Tmux { [pscustomobject]@{ ExitCode = 1; Output = 'execvpe(tmux) failed' } }
+            $config = Get-LegionPiConfig
+            $config.Endpoints = @()
+            $config.Commands = @()
+            $health = Get-LegionPiHealth -Config $config
+            $health.Status | Should -Be 'Missing'
+            ($health | Get-LegionPiSummary).Overall | Should -Not -Be 'Healthy'
         }
     }
 
