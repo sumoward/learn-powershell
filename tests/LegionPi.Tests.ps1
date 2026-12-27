@@ -281,3 +281,287 @@ Describe 'Write-LegionPiHealthLog' {
         $record.checks[0].Name | Should -Be 'Ollama'
     }
 }
+
+Describe 'Get-LegionPiConfig input validation' {
+    It 'rejects <Label>' -ForEach @(
+        @{ Label = 'a quoted boolean for Tmux Enabled'; Json = '{"Tmux":{"Enabled":"false"}}'; Message = '*Tmux Enabled must be*' }
+        @{ Label = 'a quoted boolean for Required'; Json = '{"Endpoints":[{"Name":"A","Url":"http://localhost:1/","Required":"false"}]}'; Message = '*Required on endpoint*' }
+        @{ Label = 'a non-numeric timeout'; Json = '{"TimeoutSec":"abc"}'; Message = '*TimeoutSec must be*' }
+        @{ Label = 'a fractional timeout'; Json = '{"TimeoutSec":2.5}'; Message = '*TimeoutSec must be*' }
+        @{ Label = 'a misspelt top-level key'; Json = '{"Endpoint":[]}'; Message = "*Unknown setting 'Endpoint'*" }
+        @{ Label = 'a misspelt Tmux key'; Json = '{"Tmux":{"Session":"x"}}'; Message = "*Unknown setting 'Session'*" }
+        @{ Label = 'a misspelt endpoint key'; Json = '{"Endpoints":[{"Name":"A","Uri":"http://localhost:1/"}]}'; Message = "*Unknown setting 'Uri'*" }
+        @{ Label = 'a Tmux value that is not a table'; Json = '{"Tmux":"pi-swarm"}'; Message = '*Tmux must be a table*' }
+        @{ Label = 'a wildcard command'; Json = '{"Commands":["*"]}'; Message = '*Commands entries*' }
+        @{ Label = 'shell syntax in a pane name'; Json = '{"Tmux":{"Panes":["a; touch x"]}}'; Message = '*Tmux Panes entries*' }
+        @{ Label = 'shell syntax in the distro'; Json = '{"Tmux":{"Distro":"a;b"}}'; Message = '*Distro must be*' }
+        @{ Label = 'a session name ending in a newline'; Json = '{"Tmux":{"SessionName":"pi\n"}}'; Message = '*SessionName must be*' }
+        @{ Label = 'a password in a URL'; Json = '{"Endpoints":[{"Name":"A","Url":"http://me:hunter2@localhost/"}]}'; Message = '*user name or password*' }
+        @{ Label = 'a JSON array'; Json = '[1,2]'; Message = '*JSON object*' }
+        @{ Label = 'an empty file'; Json = ''; Message = '*JSON object*' }
+    ) {
+        $path = Join-Path $TestDrive 'invalid.json'
+        Set-Content -LiteralPath $path -Value $Json
+        { Get-LegionPiConfig -Path $path } | Should -Throw $Message
+    }
+
+    It 'accepts real booleans and an empty Commands list' {
+        $path = Join-Path $TestDrive 'ok.json'
+        '{"Commands":[],"Tmux":{"Enabled":false}}' | Set-Content $path
+        $config = Get-LegionPiConfig -Path $path
+        $config.Commands.Count | Should -Be 0
+        $config.Tmux.Enabled | Should -BeFalse
+    }
+}
+
+Describe 'Command check' {
+    It 'does not count a PowerShell function as a command on PATH' {
+        function global:legionpi-only-a-function { }
+        try {
+            $config = Get-LegionPiConfig
+            $config.Commands = @('legionpi-only-a-function')
+            $config.Tmux.Enabled = $false
+            $health = Get-LegionPiHealth -Config $config -Probe { [pscustomobject]@{ StatusCode = 200 } }
+            ($health | Where-Object Kind -eq 'Command').Status | Should -Be 'Missing'
+        }
+        finally {
+            Remove-Item function:legionpi-only-a-function
+        }
+    }
+}
+
+Describe 'Launch plan reasons' {
+    It 'does not claim everything is up when something is down' {
+        $plan = @(New-LegionPiLaunchPlan -Health @(
+            New-Health 'Ollama' 'Http' 'Up'
+            New-Health 'Basalt' 'Http' 'Down'
+        ))
+        $plan[0].Action | Should -Be 'None'
+        $plan[0].Reason | Should -Match 'Basalt'
+        $plan[0].Reason | Should -Not -Match 'Everything'
+    }
+
+    It 'says when the ollama command was never checked' {
+        $plan = @(New-LegionPiLaunchPlan -Health @(New-Health 'Ollama' 'Http' 'Down'))
+        $plan[0].Reason | Should -Match 'not checked'
+    }
+}
+
+Describe 'Launch ordering' {
+    It 'skips the wait when the service failed to start' {
+        $plan = @(
+            [pscustomobject]@{ Action = 'StartOllama'; Target = 'Ollama'; Command = 'ollama serve'; Reason = 't' }
+            [pscustomobject]@{ Action = 'WaitForEndpoint'; Target = 'Ollama'; Command = 'poll'; Reason = 't' }
+        )
+        $results = @($plan | Invoke-LegionPiLaunchPlan -WarningAction SilentlyContinue -Executor { throw 'no' })
+        $results.Result | Should -Be @('Failed', 'Skipped')
+    }
+
+    It 'plans without executing under -Preview' {
+        $plan = [pscustomobject]@{ Action = 'StartOllama'; Target = 'Ollama'; Command = 'ollama serve'; Reason = 't' }
+        $results = @($plan | Invoke-LegionPiLaunchPlan -Preview -Executor { throw 'should not run' })
+        $results[0].Result | Should -Be 'Planned'
+    }
+}
+
+Describe 'Reaching tmux' {
+    It 'goes through wsl.exe -e on Windows so no Linux shell re-parses arguments' {
+        $previous = $env:OS
+        $env:OS = 'Windows_NT'
+        try {
+            InModuleScope LegionPi {
+                Mock Get-Command { $true } -ParameterFilter { $Name -eq 'wsl.exe' }
+                $tmux = Get-TmuxCommand -Distro 'Ubuntu'
+                $tmux.File | Should -Be 'wsl.exe'
+                $tmux.Prefix | Should -Be @('-d', 'Ubuntu', '-e', 'tmux')
+            }
+        }
+        finally {
+            $env:OS = $previous
+        }
+    }
+
+    It 'reports unknown, not up, when tmux itself fails' {
+        InModuleScope LegionPi {
+            Mock Get-TmuxCommand { [pscustomobject]@{ File = 'wsl.exe'; Prefix = @('-e', 'tmux') } }
+            Mock Invoke-Tmux { [pscustomobject]@{ ExitCode = 1; Output = 'no installed distributions' } }
+            Test-DefaultTmuxSession -SessionName 'pi-swarm' | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'removes a half-built session when a split fails' {
+        InModuleScope LegionPi {
+            Mock Get-TmuxCommand { [pscustomobject]@{ File = 'tmux'; Prefix = @() } }
+            Mock Invoke-Tmux {
+                [pscustomobject]@{ ExitCode = [int]($Arguments[0] -eq 'split-window'); Output = '%0' }
+            }
+            { New-DefaultTmuxSession -SessionName 'half' -Panes 'a', 'b' } | Should -Throw '*split-window*'
+            Should -Invoke Invoke-Tmux -Times 1 -Exactly -ParameterFilter { $Arguments[0] -eq 'kill-session' }
+        }
+    }
+}
+
+Describe 'Real tmux' -Skip:($env:OS -eq 'Windows_NT' -or -not (Get-Command tmux -ErrorAction SilentlyContinue)) {
+    BeforeAll {
+        # A private tmux server, so nothing touches the sessions of whoever
+        # runs the tests.
+        $script:savedTmux = $env:TMUX
+        $script:savedTmuxDir = $env:TMUX_TMPDIR
+        $script:tmuxDir = Join-Path ([System.IO.Path]::GetTempPath()) "lp-$PID"
+        New-Item -ItemType Directory -Path $script:tmuxDir -Force | Out-Null
+        $env:TMUX = $null
+        $env:TMUX_TMPDIR = $script:tmuxDir
+    }
+
+    AfterAll {
+        & tmux kill-server 2>$null
+        $env:TMUX = $script:savedTmux
+        $env:TMUX_TMPDIR = $script:savedTmuxDir
+        Remove-Item -LiteralPath $script:tmuxDir -Recurse -Force
+    }
+
+    It 'creates every pane, titled, even with more than fit in 80x24' {
+        $path = Join-Path $TestDrive 'panes.json'
+        $panes = 1..10 | ForEach-Object { "p$_" }
+        @{ Tmux = @{ SessionName = 'many'; Panes = $panes } } | ConvertTo-Json -Depth 3 | Set-Content $path
+        $config = Get-LegionPiConfig -Path $path
+        $plan = [pscustomobject]@{ Action = 'CreateTmuxSession'; Target = 'many'; Command = 'tmux'; Reason = 't' }
+
+        $result = $plan | Invoke-LegionPiLaunchPlan -Config $config
+
+        $result.Result | Should -Be 'Executed'
+        @(& tmux list-panes -t '=many:' -F '#{pane_index}').Count | Should -Be 10
+    }
+
+    It 'does not mistake a longer session name for the one asked about' {
+        & tmux new-session -d -s 'pi-swarm-old'
+        InModuleScope LegionPi {
+            Test-DefaultTmuxSession -SessionName 'pi-swarm' | Should -BeFalse
+            Test-DefaultTmuxSession -SessionName 'pi-swarm-old' | Should -BeTrue
+        }
+    }
+
+    It 'leaves an existing session alone when creation fails' {
+        & tmux new-session -d -s 'keep'
+        InModuleScope LegionPi {
+            { New-DefaultTmuxSession -SessionName 'keep' -Panes 'a' } | Should -Throw '*new-session*'
+            Test-DefaultTmuxSession -SessionName 'keep' | Should -BeTrue
+        }
+    }
+}
+
+Describe 'Starting ollama' -Skip:($env:OS -eq 'Windows_NT') {
+    It 'releases the caller''s output and keeps logging to a file' {
+        $bin = Join-Path $TestDrive 'bin'
+        New-Item -ItemType Directory -Path $bin | Out-Null
+        $fake = Join-Path $bin 'ollama'
+        Set-Content -LiteralPath $fake -Value "#!/bin/sh`nsleep 3`necho late-line"
+        & chmod +x $fake
+        $previous = $env:PATH
+        $env:PATH = "$bin$([System.IO.Path]::PathSeparator)$previous"
+        try {
+            $module = Join-Path $PSScriptRoot '../src/LegionPi/LegionPi.psd1'
+            $child = "Import-Module '$module'; [pscustomobject]@{ Action = 'StartOllama'; Target = 'Ollama'; " +
+                "Command = 'ollama serve'; Reason = 't' } | Invoke-LegionPiLaunchPlan | ForEach-Object Detail"
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            $detail = & (Get-Process -Id $PID).Path -NoProfile -Command $child
+            $watch.Elapsed.TotalSeconds | Should -BeLessThan 3
+            $log = [regex]::Match("$detail", 'log: (.+)\)').Groups[1].Value
+            Start-Sleep -Seconds 4
+            Get-Content -LiteralPath $log | Should -Contain 'late-line'
+            Remove-Item -LiteralPath $log
+        }
+        finally {
+            $env:PATH = $previous
+        }
+    }
+}
+
+Describe 'Start-LegionPi.ps1' {
+    BeforeAll {
+        $script:shell = (Get-Process -Id $PID).Path
+        $script:entry = Join-Path $PSScriptRoot '../Start-LegionPi.ps1'
+        $script:config = Join-Path $TestDrive 'entry.json'
+        @{
+            TimeoutSec = 1
+            Endpoints  = @(@{ Name = 'Ollama'; Url = 'http://127.0.0.1:1/' })
+            Commands   = @()
+            Tmux       = @{ Enabled = $false }
+        } | ConvertTo-Json -Depth 3 | Set-Content $script:config
+    }
+
+    It 'exits 3, not 1 (degraded), for a bad config' {
+        $bad = Join-Path $TestDrive 'bad.json'
+        '{"TimeoutSec":0}' | Set-Content $bad
+        $ErrorActionPreference = 'Continue'   # 5.1: stderr is not a test failure
+        & $script:shell -NoProfile -File $script:entry -ConfigPath $bad 2>$null | Out-Null
+        $LASTEXITCODE | Should -Be 3
+    }
+
+    It 'writes no health log under -WhatIf' {
+        $log = Join-Path $TestDrive 'whatif.jsonl'
+        $command = "& '$script:entry' -ConfigPath '$script:config' -LogPath '$log' -WhatIf"
+        & $script:shell -NoProfile -Command $command | Out-Null
+        Test-Path -LiteralPath $log | Should -BeFalse
+    }
+
+    It 'keeps stdout pure JSON with -Launch -WhatIf' {
+        $cold = Join-Path $TestDrive 'cold.json'
+        @{
+            TimeoutSec = 1
+            Endpoints  = @(@{ Name = 'Ollama'; Url = 'http://127.0.0.1:1/' })
+            Commands   = @('ollama')
+            Tmux       = @{ Enabled = $false }
+        } | ConvertTo-Json -Depth 3 | Set-Content $cold
+        $bin = Join-Path $TestDrive 'fakebin'
+        New-Item -ItemType Directory -Path $bin | Out-Null
+        $name = if ($env:OS -eq 'Windows_NT') { 'ollama.cmd' } else { 'ollama' }
+        Set-Content -LiteralPath (Join-Path $bin $name) -Value '#!/bin/sh'
+        if ($env:OS -ne 'Windows_NT') { & chmod +x (Join-Path $bin $name) }
+        $previous = $env:PATH
+        $env:PATH = "$bin$([System.IO.Path]::PathSeparator)$previous"
+        try {
+            $out = & $script:shell -NoProfile -File $script:entry -ConfigPath $cold -Json -Launch -WhatIf
+        }
+        finally {
+            $env:PATH = $previous
+        }
+        $report = $out -join "`n" | ConvertFrom-Json
+        $report.launch.Result | Should -Contain 'Planned'
+    }
+
+    It 'honours -Confirm instead of launching unasked' {
+        $cold = Join-Path $TestDrive 'confirm.json'
+        @{
+            TimeoutSec = 1
+            Endpoints  = @(@{ Name = 'Ollama'; Url = 'http://127.0.0.1:1/' })
+            Commands   = @('ollama')
+            Tmux       = @{ Enabled = $false }
+        } | ConvertTo-Json -Depth 3 | Set-Content $cold
+        $bin = Join-Path $TestDrive 'confirmbin'
+        New-Item -ItemType Directory -Path $bin | Out-Null
+        $marker = Join-Path $TestDrive 'started'
+        if ($env:OS -eq 'Windows_NT') {
+            Set-Content -LiteralPath (Join-Path $bin 'ollama.cmd') -Value "echo x > `"$marker`""
+        }
+        else {
+            Set-Content -LiteralPath (Join-Path $bin 'ollama') -Value "#!/bin/sh`necho x > '$marker'"
+            & chmod +x (Join-Path $bin 'ollama')
+        }
+        $previous = $env:PATH
+        $env:PATH = "$bin$([System.IO.Path]::PathSeparator)$previous"
+        try {
+            # -NonInteractive turns the confirmation prompt into an error.
+            $ErrorActionPreference = 'Continue'
+            & $script:shell -NoProfile -NonInteractive -File $script:entry -ConfigPath $cold -Launch -Confirm 2>$null |
+                Out-Null
+            $code = $LASTEXITCODE
+        }
+        finally {
+            $env:PATH = $previous
+        }
+        $code | Should -Be 3
+        Start-Sleep -Seconds 1
+        Test-Path -LiteralPath $marker | Should -BeFalse
+    }
+}

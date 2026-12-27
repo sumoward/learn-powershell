@@ -48,6 +48,64 @@ function Get-ConfigValue {
     return $Default
 }
 
+function Assert-ConfigTable {
+    # A misspelt key would otherwise be ignored and the default used in
+    # silence, so unknown keys are errors.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [AllowNull()] $InputObject,
+        [Parameter(Mandatory)] [string] $Label,
+        [Parameter(Mandatory)] [string[]] $Allowed
+    )
+    if ($InputObject -is [System.Collections.IDictionary]) {
+        $keys = @($InputObject.Keys)
+    }
+    elseif ($InputObject -is [System.Management.Automation.PSCustomObject]) {
+        $keys = @($InputObject.PSObject.Properties | ForEach-Object { $_.Name })
+    }
+    else {
+        throw "$Label must be a table of settings"
+    }
+    foreach ($key in $keys) {
+        if ($key -notin $Allowed) {
+            throw "Unknown setting '$key' in $Label (allowed: $($Allowed -join ', '))"
+        }
+    }
+}
+
+function Get-ConfigBoolean {
+    # [bool]'false' is $true in PowerShell, so only real booleans pass.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [AllowNull()] $InputObject,
+        [Parameter(Mandatory)] [string] $Name,
+        [Parameter(Mandatory)] [bool] $Default,
+        [Parameter(Mandatory)] [string] $Label
+    )
+    $value = Get-ConfigValue $InputObject $Name $Default
+    if ($value -isnot [bool]) {
+        throw "$Label must be `$true or `$false (got '$value')"
+    }
+    $value
+}
+
+function Get-ConfigNameList {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [AllowNull()] $InputObject,
+        [Parameter(Mandatory)] [string] $Name,
+        [Parameter(Mandatory)] [string[]] $Default,
+        [Parameter(Mandatory)] [string] $Label
+    )
+    foreach ($item in @(Get-ConfigValue $InputObject $Name $Default)) {
+        if ($null -eq $item -or ($item -is [string] -and $item -eq '')) { continue }
+        if ($item -isnot [string] -or $item -notmatch '^[A-Za-z0-9_.+-]+\z') {
+            throw "$Label entries may only use letters, digits, '.', '_', '+' or '-' (got '$item')"
+        }
+        $item
+    }
+}
+
 function New-HealthResult {
     [CmdletBinding()]
     param(
@@ -91,26 +149,108 @@ function Invoke-DefaultHttpProbe {
     [pscustomobject]@{ StatusCode = [int]$response.StatusCode }
 }
 
+function Get-TmuxCommand {
+    # How to reach tmux: through WSL on Windows, directly elsewhere.
+    # 'wsl.exe -e' skips the Linux shell, so arguments are never re-parsed.
+    [CmdletBinding()]
+    param([string] $Distro = '')
+    if ($env:OS -eq 'Windows_NT' -and (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
+        $prefix = @()
+        if ($Distro) { $prefix += @('-d', $Distro) }
+        return [pscustomobject]@{ File = 'wsl.exe'; Prefix = $prefix + @('-e', 'tmux') }
+    }
+    if (Get-Command tmux -CommandType Application -ErrorAction SilentlyContinue) {
+        return [pscustomobject]@{ File = 'tmux'; Prefix = @() }
+    }
+    return $null
+}
+
+function Invoke-Tmux {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] $Tmux,
+        [Parameter(Mandatory)] [string[]] $Arguments
+    )
+    # Windows PowerShell 5.1 turns redirected native stderr into a
+    # terminating error when the preference is 'Stop'.
+    $ErrorActionPreference = 'Continue'
+    $all = @($Tmux.Prefix) + $Arguments
+    $output = & $Tmux.File @all 2>&1
+    [pscustomobject]@{
+        ExitCode = $LASTEXITCODE
+        Output   = (@($output | ForEach-Object { "$_" }) -join "`n").Trim()
+    }
+}
+
 function Test-DefaultTmuxSession {
-    # Returns $true/$false for "session exists", or $null when neither WSL
-    # nor a local tmux is available to ask.
+    # Returns $true/$false for "session exists", or $null when there is no
+    # working tmux to ask.
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)] [string] $SessionName,
         [string] $Distro = ''
     )
-    if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
-        $wslArgs = @()
-        if ($Distro) { $wslArgs += @('-d', $Distro) }
-        $wslArgs += @('tmux', 'has-session', '-t', $SessionName)
-        & wsl.exe @wslArgs 2>$null
-        return ($LASTEXITCODE -eq 0)
+    $tmux = Get-TmuxCommand -Distro $Distro
+    if (-not $tmux) { return $null }
+    if ((Invoke-Tmux -Tmux $tmux -Arguments '-V').ExitCode -ne 0) { return $null }
+    # '=' asks for an exact name; a bare name also matches as a prefix.
+    return ((Invoke-Tmux -Tmux $tmux -Arguments 'has-session', '-t', "=$SessionName").ExitCode -eq 0)
+}
+
+function New-DefaultTmuxSession {
+    # One tmux call per step, targeting pane ids. A half-built session is
+    # removed so that the next run can try again.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [string] $SessionName,
+        [Parameter(Mandatory)] [string[]] $Panes,
+        [string] $Distro = ''
+    )
+    $tmux = Get-TmuxCommand -Distro $Distro
+    if (-not $tmux) { throw 'Neither wsl.exe nor tmux is available' }
+
+    $run = {
+        param([string[]] $Arguments)
+        $result = Invoke-Tmux -Tmux $tmux -Arguments $Arguments
+        if ($result.ExitCode -ne 0) {
+            throw "tmux $($Arguments[0]) exited with code $($result.ExitCode): $($result.Output)"
+        }
+        $result.Output
     }
-    if (Get-Command tmux -ErrorAction SilentlyContinue) {
-        & tmux has-session -t $SessionName 2>$null
-        return ($LASTEXITCODE -eq 0)
+
+    # A detached session defaults to 80x24, too small for many panes.
+    $paneId = & $run 'new-session', '-d', '-s', $SessionName, '-x', '200', '-y', '50', '-P', '-F', '#{pane_id}'
+    try {
+        $null = & $run 'select-pane', '-t', $paneId, '-T', $Panes[0]
+        foreach ($title in ($Panes | Select-Object -Skip 1)) {
+            $paneId = & $run 'split-window', '-t', $paneId, '-P', '-F', '#{pane_id}'
+            $null = & $run 'select-pane', '-t', $paneId, '-T', $title
+            $null = & $run 'select-layout', '-t', $paneId, 'tiled'
+        }
     }
-    return $null
+    catch {
+        $null = Invoke-Tmux -Tmux $tmux -Arguments 'kill-session', '-t', "=$SessionName"
+        throw
+    }
+}
+
+function Start-DefaultOllama {
+    [CmdletBinding()]
+    param()
+    if (-not (Get-Command ollama -CommandType Application -ErrorAction SilentlyContinue)) {
+        throw 'The ollama command was not found on PATH'
+    }
+    if ($env:OS -eq 'Windows_NT') {
+        Start-Process -FilePath 'ollama' -ArgumentList 'serve' -WindowStyle Hidden -Confirm:$false -ErrorAction Stop
+        return 'Started ollama serve'
+    }
+    # The shell does the redirect: a server left holding our stdout hangs
+    # callers that capture it, and -RedirectStandardOutput stops being
+    # drained once this process exits.
+    $log = Join-Path ([System.IO.Path]::GetTempPath()) "legionpi-ollama-$([guid]::NewGuid().ToString('N')).log"
+    $script = "exec nohup ollama serve < /dev/null > '$log' 2>&1"
+    Start-Process -FilePath '/bin/sh' -ArgumentList "-c `"$script`"" -Confirm:$false -ErrorAction Stop
+    "Started ollama serve (log: $log)"
 }
 
 # --------------------------------------------------------------------------
@@ -138,19 +278,27 @@ function Get-LegionPiConfig {
 
     $raw = $null
     if ($Path) {
-        if (-not (Test-Path -LiteralPath $Path)) {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
             throw "Config file not found: $Path"
         }
         switch ([System.IO.Path]::GetExtension($Path).ToLowerInvariant()) {
             '.psd1' { $raw = Import-PowerShellDataFile -LiteralPath $Path }
-            '.json' { $raw = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json }
+            '.json' {
+                $text = [string](Get-Content -LiteralPath $Path -Raw)
+                if (-not $text.TrimStart().StartsWith('{')) {
+                    throw "Config file must contain a JSON object: $Path"
+                }
+                $raw = $text | ConvertFrom-Json
+            }
             default { throw "Unsupported config format '$Path' - use .psd1 or .json" }
         }
+        Assert-ConfigTable $raw 'config' 'TimeoutSec', 'Endpoints', 'Commands', 'Tmux', 'LogPath'
     }
 
-    $timeoutSec = [int](Get-ConfigValue $raw 'TimeoutSec' 3)
-    if ($timeoutSec -lt 1 -or $timeoutSec -gt 60) {
-        throw "TimeoutSec must be between 1 and 60 (got $timeoutSec)"
+    $timeoutSec = Get-ConfigValue $raw 'TimeoutSec' 3
+    if (($timeoutSec -isnot [int] -and $timeoutSec -isnot [long]) -or
+        $timeoutSec -lt 1 -or $timeoutSec -gt 60) {
+        throw "TimeoutSec must be a whole number between 1 and 60 (got '$timeoutSec')"
     }
 
     $defaultEndpoints = @(
@@ -162,6 +310,9 @@ function Get-LegionPiConfig {
     $rawEndpoints = Get-ConfigValue $raw 'Endpoints' $defaultEndpoints
     $endpoints = @(
         foreach ($endpoint in @($rawEndpoints)) {
+            if ($null -ne $endpoint) {
+                Assert-ConfigTable $endpoint 'an endpoint' 'Name', 'Url', 'Required'
+            }
             $name = [string](Get-ConfigValue $endpoint 'Name' '')
             $url  = [string](Get-ConfigValue $endpoint 'Url' '')
             if (-not $name) { throw 'Every endpoint needs a Name' }
@@ -170,10 +321,14 @@ function Get-LegionPiConfig {
                 $uri.Scheme -notin @('http', 'https')) {
                 throw "Endpoint '$name' has an invalid Url: '$url'"
             }
+            # Targets are printed and logged, so a password would leak there.
+            if ($uri.UserInfo) {
+                throw "Endpoint '$name' must not put a user name or password in its Url"
+            }
             [pscustomobject]@{
                 Name     = $name
                 Url      = $url
-                Required = [bool](Get-ConfigValue $endpoint 'Required' $false)
+                Required = Get-ConfigBoolean $endpoint 'Required' $false "Required on endpoint '$name'"
             }
         }
     )
@@ -181,35 +336,34 @@ function Get-LegionPiConfig {
     $duplicate = $endpoints | Group-Object Name | Where-Object Count -gt 1 | Select-Object -First 1
     if ($duplicate) { throw "Duplicate endpoint name: $($duplicate.Name)" }
 
-    $commands = @(
-        foreach ($command in @(Get-ConfigValue $raw 'Commands' @('ollama', 'wsl'))) {
-            [string]$command
-        }
-    ) | Where-Object { $_ }
+    $commands = @(Get-ConfigNameList $raw 'Commands' @('ollama', 'wsl') 'Commands')
 
     $rawTmux = Get-ConfigValue $raw 'Tmux' $null
+    if ($null -ne $rawTmux) {
+        Assert-ConfigTable $rawTmux 'Tmux' 'Enabled', 'SessionName', 'Distro', 'Panes'
+    }
     $sessionName = [string](Get-ConfigValue $rawTmux 'SessionName' 'pi-swarm')
-    if ($sessionName -notmatch '^[A-Za-z0-9_-]+$') {
+    if ($sessionName -notmatch '^[A-Za-z0-9_-]+\z') {
         throw "Tmux SessionName must be letters, digits, '-' or '_' (got '$sessionName')"
     }
-    $panes = @(
-        foreach ($pane in @(Get-ConfigValue $rawTmux 'Panes' @('lead', 'worker-1', 'worker-2', 'worker-3'))) {
-            [string]$pane
-        }
-    ) | Where-Object { $_ }
+    $distro = [string](Get-ConfigValue $rawTmux 'Distro' '')
+    if ($distro -notmatch '^[A-Za-z0-9_.-]*\z') {
+        throw "Tmux Distro must be letters, digits, '.', '-' or '_' (got '$distro')"
+    }
+    $panes = @(Get-ConfigNameList $rawTmux 'Panes' @('lead', 'worker-1', 'worker-2', 'worker-3') 'Tmux Panes')
     if ($panes.Count -eq 0) { throw 'Tmux Panes must not be empty' }
     $duplicatePane = $panes | Group-Object | Where-Object Count -gt 1 | Select-Object -First 1
     if ($duplicatePane) { throw "Duplicate tmux pane name: $($duplicatePane.Name)" }
 
     [pscustomobject]@{
         PSTypeName = 'LegionPi.Config'
-        TimeoutSec = $timeoutSec
+        TimeoutSec = [int]$timeoutSec
         Endpoints  = $endpoints
         Commands   = $commands
         Tmux       = [pscustomobject]@{
-            Enabled     = [bool](Get-ConfigValue $rawTmux 'Enabled' $true)
+            Enabled     = Get-ConfigBoolean $rawTmux 'Enabled' $true 'Tmux Enabled'
             SessionName = $sessionName
-            Distro      = [string](Get-ConfigValue $rawTmux 'Distro' '')
+            Distro      = $distro
             Panes       = $panes
         }
         LogPath    = [string](Get-ConfigValue $raw 'LogPath' '')
@@ -286,7 +440,11 @@ function Get-LegionPiHealth {
     )
     if (-not $Config) { $Config = Get-LegionPiConfig }
     if (-not $CommandResolver) {
-        $CommandResolver = { param($Name) Get-Command $Name -ErrorAction SilentlyContinue }
+        $CommandResolver = {
+            param($Name)
+            Get-Command $Name -CommandType Application, ExternalScript -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+        }
     }
     if (-not $TmuxProbe) {
         $TmuxProbe = { param($SessionName, $Distro) Test-DefaultTmuxSession -SessionName $SessionName -Distro $Distro }
@@ -316,7 +474,7 @@ function Get-LegionPiHealth {
         if ($null -eq $exists) {
             New-HealthResult -Name $Config.Tmux.SessionName -Kind Tmux `
                 -Target "tmux:$($Config.Tmux.SessionName)" -Status Skipped `
-                -Detail 'Neither wsl.exe nor tmux available to ask'
+                -Detail 'No working tmux to ask (directly or through wsl.exe)'
         }
         elseif ($exists) {
             New-HealthResult -Name $Config.Tmux.SessionName -Kind Tmux `
@@ -395,9 +553,9 @@ function Write-LegionPiHealthLog {
     if ($PSCmdlet.ShouldProcess($Path, 'Append health log line')) {
         $directory = Split-Path -Parent $Path
         if ($directory -and -not (Test-Path -LiteralPath $directory)) {
-            New-Item -ItemType Directory -Path $directory -Force | Out-Null
+            New-Item -ItemType Directory -Path $directory -Force -Confirm:$false | Out-Null
         }
-        Add-Content -LiteralPath $Path -Value $line -Encoding UTF8
+        Add-Content -LiteralPath $Path -Value $line -Encoding UTF8 -Confirm:$false
     }
     [pscustomobject]@{ Path = $Path; Line = $line }
 }
@@ -418,8 +576,9 @@ function New-LegionPiLaunchPlan {
           * tmux session Missing -> CreateTmuxSession with the configured
             panes. Session check Skipped -> Manual (cannot verify).
           * A required endpoint Down with no start action -> Manual.
-          * Everything Up -> a single None action, so callers always get
-            an explicit answer instead of an empty stream.
+          * Nothing to do -> a single None action, so callers always get
+            an explicit answer instead of an empty stream. Its Reason names
+            anything still not up.
         Each action carries the human-readable Command it represents, so
         -WhatIf output and logs show exactly what would run.
     .EXAMPLE
@@ -458,8 +617,12 @@ function New-LegionPiLaunchPlan {
             & $addAction 'StartOllama' 'Ollama' 'ollama serve' 'Ollama endpoint is down but the ollama command is installed'
             & $addAction 'WaitForEndpoint' 'Ollama' "poll $($ollama.Target)" 'Wait for Ollama to accept requests before starting panes'
         }
-        else {
+        elseif ($ollamaCommand) {
             & $addAction 'Manual' 'Ollama' 'install Ollama, then re-run' 'Ollama endpoint is down and the ollama command was not found'
+        }
+        else {
+            & $addAction 'Manual' 'Ollama' "add 'ollama' to Commands, or start it yourself" `
+                'Ollama endpoint is down and the ollama command was not checked'
         }
     }
 
@@ -487,7 +650,14 @@ function New-LegionPiLaunchPlan {
     }
 
     if ($actions.Count -eq 0) {
-        & $addAction 'None' '-' '-' 'Everything checked is up; nothing to launch'
+        $notUp = @($Health | Where-Object Status -in 'Down', 'Missing' | ForEach-Object { $_.Name })
+        $reason = if ($notUp.Count) {
+            "No launch action for what is not up: $($notUp -join ', ')"
+        }
+        else {
+            'Everything checked is up; nothing to launch'
+        }
+        & $addAction 'None' '-' '-' $reason
     }
     $actions.ToArray()
 }
@@ -499,10 +669,12 @@ function Invoke-LegionPiLaunchPlan {
     .DESCRIPTION
         Each action goes through ShouldProcess, so -WhatIf prints what
         would happen and returns Result 'Planned' without touching the
-        machine. Real execution: StartOllama uses Start-Process with a
-        hidden window; CreateTmuxSession drives wsl.exe (or local tmux)
-        and checks $LASTEXITCODE, because native commands do not throw on
-        failure in PowerShell; WaitForEndpoint polls with a deadline;
+        machine (-Preview does the same without printing, for JSON output).
+        Real execution: StartOllama uses Start-Process (hidden window on
+        Windows, output to a temp log elsewhere); CreateTmuxSession drives
+        tmux (through wsl.exe on Windows) and checks $LASTEXITCODE, because
+        native commands do not throw on failure in PowerShell; WaitForEndpoint
+        polls with a deadline, and is skipped if starting that service failed;
         Manual/None actions are reported, never executed. The -Executor
         scriptblock seam lets tests verify orchestration without starting
         real processes.
@@ -514,44 +686,20 @@ function Invoke-LegionPiLaunchPlan {
         [Parameter(Mandatory, ValueFromPipeline)] $Plan,
         $Config,
         [scriptblock] $Executor,
-        [ValidateRange(1, 300)] [int] $WaitTimeoutSec = 60
+        [ValidateRange(1, 300)] [int] $WaitTimeoutSec = 60,
+        [switch] $Preview
     )
     begin {
+        $startFailed = @{}
         if (-not $Config) { $Config = Get-LegionPiConfig }
         if (-not $Executor) {
             $Executor = {
                 param($Action, $Config, $WaitTimeoutSec)
                 switch ($Action.Action) {
-                    'StartOllama' {
-                        $startParams = @{ FilePath = 'ollama'; ArgumentList = 'serve'; ErrorAction = 'Stop' }
-                        # -WindowStyle exists only on Windows editions.
-                        if ($env:OS -eq 'Windows_NT') { $startParams.WindowStyle = 'Hidden' }
-                        Start-Process @startParams
-                        'Started ollama serve'
-                    }
+                    'StartOllama' { Start-DefaultOllama }
                     'CreateTmuxSession' {
-                        $tmuxArgs = [System.Collections.Generic.List[string]]::new()
-                        $tmuxArgs.AddRange([string[]]@('new-session', '-d', '-s', $Config.Tmux.SessionName, '-n', $Config.Tmux.Panes[0]))
-                        foreach ($pane in $Config.Tmux.Panes | Select-Object -Skip 1) {
-                            $tmuxArgs.AddRange([string[]]@(';', 'split-window', '-t', $Config.Tmux.SessionName, ';', 'select-pane', '-T', $pane))
-                        }
-                        $tmuxArgs.AddRange([string[]]@(';', 'select-layout', '-t', $Config.Tmux.SessionName, 'tiled'))
-                        if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
-                            $wslArgs = @()
-                            if ($Config.Tmux.Distro) { $wslArgs += @('-d', $Config.Tmux.Distro) }
-                            $wslArgs += 'tmux'
-                            $wslArgs += $tmuxArgs.ToArray()
-                            & wsl.exe @wslArgs
-                        }
-                        elseif (Get-Command tmux -ErrorAction SilentlyContinue) {
-                            & tmux @($tmuxArgs.ToArray())
-                        }
-                        else {
-                            throw 'Neither wsl.exe nor tmux is available'
-                        }
-                        if ($LASTEXITCODE -ne 0) {
-                            throw "tmux exited with code $LASTEXITCODE"
-                        }
+                        New-DefaultTmuxSession -SessionName $Config.Tmux.SessionName `
+                            -Panes $Config.Tmux.Panes -Distro $Config.Tmux.Distro
                         "Created tmux session '$($Config.Tmux.SessionName)' with $($Config.Tmux.Panes.Count) pane(s)"
                     }
                     'WaitForEndpoint' {
@@ -580,7 +728,16 @@ function Invoke-LegionPiLaunchPlan {
                 }
                 continue
             }
-            if ($PSCmdlet.ShouldProcess("$($action.Action) $($action.Target)", $action.Command)) {
+            if ($action.Action -eq 'WaitForEndpoint' -and $startFailed[$action.Target]) {
+                [pscustomobject]@{
+                    PSTypeName = 'LegionPi.LaunchResult'
+                    Action = $action.Action; Target = $action.Target
+                    Result = 'Skipped'; Detail = "$($action.Target) failed to start"
+                }
+                continue
+            }
+            if (-not $Preview -and
+                $PSCmdlet.ShouldProcess("$($action.Action) $($action.Target)", $action.Command)) {
                 try {
                     $detail = & $Executor $action $Config $WaitTimeoutSec
                     [pscustomobject]@{
@@ -590,6 +747,7 @@ function Invoke-LegionPiLaunchPlan {
                     }
                 }
                 catch {
+                    if ($action.Action -eq 'StartOllama') { $startFailed[$action.Target] = $true }
                     Write-Warning "$($action.Action) $($action.Target) failed: $($_.Exception.Message)"
                     [pscustomobject]@{
                         PSTypeName = 'LegionPi.LaunchResult'

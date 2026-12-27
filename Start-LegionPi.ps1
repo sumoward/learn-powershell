@@ -6,7 +6,9 @@
     Checks Ollama, Basalt, the swarm dashboard/API, the ollama/wsl commands
     and the pi-swarm tmux session, prints a table plus a launch plan, and
     exits 0 (healthy), 1 (degraded) or 2 (down) so scripts and scheduled
-    tasks can branch on the result.
+    tasks can branch on the result, or 3 if the check itself could not run
+    (for example a bad config file). The code describes the machine as it
+    was checked, before anything -Launch started.
 
     Nothing is started unless you pass -Launch, and -Launch -WhatIf shows
     exactly what would run without touching the machine.
@@ -36,26 +38,49 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-Import-Module (Join-Path $PSScriptRoot 'src/LegionPi/LegionPi.psd1') -Force
 
-$configParams = @{}
-if ($ConfigPath) { $configParams.Path = $ConfigPath }
-$config = Get-LegionPiConfig @configParams
-if ($LogPath) { $config.LogPath = $LogPath }
+# Preference variables do not flow into module functions, so pass them on.
+$shouldProcess = @{ WhatIf = [bool]$WhatIfPreference }
+if ($PSBoundParameters.ContainsKey('Confirm')) { $shouldProcess.Confirm = $PSBoundParameters.Confirm }
 
-$health  = @(Get-LegionPiHealth -Config $config)
-$summary = $health | Get-LegionPiSummary
-$plan    = @(New-LegionPiLaunchPlan -Health $health -Config $config)
+try {
+    Import-Module (Join-Path $PSScriptRoot 'src/LegionPi/LegionPi.psd1') -Force
 
-$launchResults = @()
-if ($Launch) {
-    # Forward -WhatIf/-Confirm from this script into the plan executor.
-    $launchResults = @($plan | Invoke-LegionPiLaunchPlan -Config $config `
-        -WhatIf:$WhatIfPreference -Confirm:$false)
+    $configParams = @{}
+    if ($ConfigPath) { $configParams.Path = $ConfigPath }
+    $config = Get-LegionPiConfig @configParams
+    if ($LogPath) { $config.LogPath = $LogPath }
+
+    $health  = @(Get-LegionPiHealth -Config $config)
+    $summary = $health | Get-LegionPiSummary
+    $plan    = @(New-LegionPiLaunchPlan -Health $health -Config $config)
+
+    $launchResults = @()
+    if ($Launch) {
+        $invokeParams = @{ Config = $config }
+        if ($Json) {
+            # Warnings and "What if:" lines would land in the JSON on stdout.
+            $invokeParams.WarningAction = 'SilentlyContinue'
+            if ($WhatIfPreference) { $invokeParams.Preview = $true }
+        }
+        $launchResults = @($plan | Invoke-LegionPiLaunchPlan @invokeParams @shouldProcess)
+    }
+
+    if ($config.LogPath -and -not ($Json -and $WhatIfPreference)) {
+        try {
+            Write-LegionPiHealthLog -Health $health -Summary $summary -Path $config.LogPath @shouldProcess |
+                Out-Null
+        }
+        catch {
+            # Losing a log line should not hide the report.
+            [Console]::Error.WriteLine("LegionPi: could not write the health log: $($_.Exception.Message)")
+        }
+    }
 }
-
-if ($config.LogPath) {
-    Write-LegionPiHealthLog -Health $health -Summary $summary -Path $config.LogPath | Out-Null
+catch {
+    if ($MyInvocation.InvocationName -eq '.') { throw }
+    [Console]::Error.WriteLine("LegionPi: $($_.Exception.Message)")
+    exit 3
 }
 
 if ($Json) {

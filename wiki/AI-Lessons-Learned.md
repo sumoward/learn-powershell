@@ -60,3 +60,27 @@ What the AI got wrong building LegionPi, and what PowerShell taught.
 6. **StrictMode catches typos, not logic.** `Set-StrictMode -Version Latest`
    is on, and it did not catch the hashtable collision — that took tests
    with realistic data. Both, always.
+
+## What the review caught
+
+The first build had 24 green tests. Running it by hand in PowerShell 7 and a
+real tmux found what fakes had hidden:
+
+1. `tmux has-session -t pi-swarm` also matches `pi-swarm-old`. Ask for
+   `=pi-swarm`.
+2. A detached session is 80x24, so splitting it repeatedly runs out of room
+   and leaves a half-built session. The first pane was never titled either.
+3. Arguments to `wsl.exe` without `-e` pass through a Linux shell, where `;`
+   ends the command (from the WSL documentation; not run on Windows).
+4. `[bool]'false'` is `$true`, so `"Enabled": "false"` enabled tmux.
+5. `-WhatIf` and `-Confirm` set preference variables that module functions do
+   not see. `-Confirm` launched without asking, and `-WhatIf` still wrote the
+   health log from an interactive session.
+6. `ForEach-Object Name` obeys `-WhatIf`: it printed "Retrieve the value"
+   lines instead of returning names. `ForEach-Object { $_.Name }` does not.
+7. A started server inherits stdout, so `$out = ... -Launch` hung. On Linux,
+   `-RedirectStandardOutput` stops being drained when PowerShell exits.
+8. "Everything checked is up" was printed while endpoints were down.
+
+Lesson: an injected fake proves the decision logic, not the command line it
+stands in for.
