@@ -314,6 +314,28 @@ Describe 'Get-LegionPiConfig input validation' {
     }
 }
 
+Describe 'Single-item arrays in config' {
+    It 'rejects <Json>' -ForEach @(
+        @{ Json = '{"TimeoutSec":[5]}' }
+        @{ Json = '{"Tmux":{"Enabled":[false]}}' }
+        @{ Json = '{"Tmux":[{"SessionName":"x"}]}' }
+        @{ Json = '{"Tmux":[]}' }
+        @{ Json = '{"Endpoints":[{"Name":"a","Url":"http://localhost/","Required":[true]}]}' }
+    ) {
+        $path = Join-Path $TestDrive 'array.json'
+        Set-Content -LiteralPath $path -Value $Json
+        { Get-LegionPiConfig -Path $path } | Should -Throw
+    }
+
+    It 'still reads one-entry name lists' {
+        $path = Join-Path $TestDrive 'one.json'
+        '{"Commands":["ollama"],"Tmux":{"Panes":["solo"]}}' | Set-Content $path
+        $config = Get-LegionPiConfig -Path $path
+        $config.Commands | Should -Be @('ollama')
+        $config.Tmux.Panes | Should -Be @('solo')
+    }
+}
+
 Describe 'Command check' {
     It 'does not count a PowerShell function as a command on PATH' {
         function global:legionpi-only-a-function { }

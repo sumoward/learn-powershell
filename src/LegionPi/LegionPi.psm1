@@ -32,20 +32,21 @@ Set-StrictMode -Version Latest
 function Get-ConfigValue {
     # Read a named value from either a hashtable (from a .psd1 data file) or
     # a PSCustomObject (from JSON), so both config formats normalise the same.
+    # The leading commas stop a one-item array arriving as its only item.
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)] [AllowNull()] $InputObject,
         [Parameter(Mandatory)] [string] $Name,
         $Default = $null
     )
-    if ($null -eq $InputObject) { return $Default }
+    if ($null -eq $InputObject) { return , $Default }
     if ($InputObject -is [System.Collections.IDictionary]) {
-        if ($InputObject.Contains($Name)) { return $InputObject[$Name] }
-        return $Default
+        if ($InputObject.Contains($Name)) { return , $InputObject[$Name] }
+        return , $Default
     }
     $property = $InputObject.PSObject.Properties[$Name]
-    if ($null -ne $property) { return $property.Value }
-    return $Default
+    if ($null -ne $property) { return , $property.Value }
+    return , $Default
 }
 
 function Assert-ConfigTable {
@@ -97,7 +98,8 @@ function Get-ConfigNameList {
         [Parameter(Mandatory)] [string[]] $Default,
         [Parameter(Mandatory)] [string] $Label
     )
-    foreach ($item in @(Get-ConfigValue $InputObject $Name $Default)) {
+    $value = Get-ConfigValue $InputObject $Name $Default
+    foreach ($item in @($value)) {
         if ($null -eq $item -or ($item -is [string] -and $item -eq '')) { continue }
         if ($item -isnot [string] -or $item -notmatch '^[A-Za-z0-9_.+-]+\z') {
             throw "$Label entries may only use letters, digits, '.', '_', '+' or '-' (got '$item')"
